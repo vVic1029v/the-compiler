@@ -2,6 +2,7 @@
 pub enum Token {
     // Keywords
     Let,
+    If,
     True,
     False,
     
@@ -22,6 +23,7 @@ pub enum Token {
     GreaterThanEqual,
 
     Minus,
+    Bang,
     
     LParen,
     RParen,
@@ -41,6 +43,7 @@ const SYMBOLS: &[(&str, Token)] = &[
     ("=", Token::Assign),
     ("+", Token::Plus),
     ("-", Token::Minus),
+    ("!", Token::Bang),
     ("*", Token::Asterisk),
     ("(", Token::LParen),
     (")", Token::RParen),
@@ -53,10 +56,22 @@ impl Token {
         match self {
             Token::Equal | Token::NotEqual => 5,
             Token::LessThan | Token::GreaterThan => 7,
-            Token::Plus => 10,
+            Token::Plus | Token::Minus => 10,
             Token::Asterisk => 20,
             _ => 0,
         }
+    }
+
+    pub fn unary_precedence(&self) -> i32 {
+        match self {
+            Token::Minus => 30,
+            Token::Bang => 30,
+            _ => 0,
+        }
+    }
+
+    pub fn is_unary(&self) -> bool {
+        matches!(self, Token::Minus | Token::Bang)
     }
 }
 
@@ -154,7 +169,7 @@ impl Lexer {
                     _ => Token::Identifier(val)
                 }
             }
-            _ => panic!("Unexpected character at <{}:{}>: {}", self.row, self. column, c)
+            _ => panic!("[Lexer] Unexpected character at <{}:{}>: {}", self.row, self. column, c)
         }
     }
 }
@@ -208,29 +223,29 @@ impl Parser {
         //     ^ 
 
         // right now we are on first value
-        let mut left = match self.cur_token.clone() {
-            Token::Integer(n) => Expression::IntegerLiteral(n),
-            Token::Identifier(name) => Expression::VariableReference(name),
-            Token::True => Expression::BooleanLiteral(true),
-            Token::False => Expression::BooleanLiteral(false),
+        let mut left = if self.cur_token.is_unary() {
+            let op = self.cur_token.clone();
+            let prec = op.unary_precedence();
+            self.next_token();
+            Expression::UnaryOp(op, Box::new(self.parse_expression(prec)))
+        } else {
+            match self.cur_token.clone() {
+                Token::Integer(n) => Expression::IntegerLiteral(n),
+                Token::Identifier(name) => Expression::VariableReference(name),
+                Token::True => Expression::BooleanLiteral(true),
+                Token::False => Expression::BooleanLiteral(false),
 
-            Token::LParen => {
-                self.next_token();
-                let expr = self.parse_expression(0);
-                self.next_token();
-                if self.cur_token != Token::RParen {
-                    panic!("Expected ')' but got {:?} instead", self.cur_token);
+                Token::LParen => {
+                    self.next_token();
+                    let expr = self.parse_expression(0);
+                    self.next_token();
+                    if self.cur_token != Token::RParen {
+                        panic!("[Parser] Expected ')' but got {:?} instead", self.cur_token);
+                    }
+                    expr
                 }
-                expr
+                any => panic!("[Parser] Expected Expression but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
             }
-
-            Token::Minus => {
-                self.next_token();
-                let expr = self.parse_expression(30);
-                Expression::UnaryOp(Token::Minus, Box::new(expr))
-            }
-
-            any => panic!("Expected Expression but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
         };
 
         // climb by recursing but return left when no more climbing
@@ -257,11 +272,11 @@ impl Parser {
             n.clone()
         } else {
             // panic!("Expected identifier");
-            panic!("Expected Identifier but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column)
+            panic!("[Parser] Expected Identifier but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column)
         };
 
         self.next_token(); // equals
-        assert!(self.cur_token == Token::Assign, "Expected assignment operator");
+        assert!(self.cur_token == Token::Assign, "[Parser] Expected assignment operator");
         self.next_token(); // expression
 
         // expression
@@ -280,7 +295,7 @@ impl Parser {
             statements.push(stmt);
         }
         if self.cur_token != Token::RBrace {
-            panic!("Expected '}}' at <{}:{}>", self.lexer.row, self.lexer.column);
+            panic!("[Parser] Expected '}}' at <{}:{}>", self.lexer.row, self.lexer.column);
         }
         self.next_token(); // eat the }
         statements
@@ -291,7 +306,7 @@ impl Parser {
             Token::LBrace => Statement::Block(self.parse_block_statement()),
             Token::Let => Statement::Let(self.parse_let_statement()),
             Token::EOF => Statement::EOF,
-            any => panic!("Expected Statement but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
+            any => panic!("[Parser] Expected Statement but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
         }
     }
 }
@@ -299,7 +314,7 @@ impl Parser {
 
 
 fn main() {
-    let lexer = Lexer::new("{let x=1}");
+    let lexer = Lexer::new("{let x=1-2}");
     let mut parser = Parser::new(lexer);
 
     loop {
