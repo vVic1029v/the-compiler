@@ -391,7 +391,7 @@ impl Parser {
 
 // --- Compiler ---
 
-use std::collections::HashMap;
+use std::{collections::HashMap};
 use cranelift::prelude::*;
 use cranelift::codegen::Context;
 use cranelift_jit::{JITBuilder, JITModule};
@@ -654,28 +654,36 @@ impl Compiler {
 
 // --- Debug ---
 
-fn main() {
-    let code = "
-    let a = 50
-    let result = 67
-    match a {
-        100 => {
-            result = 2
-            let a = 99
-        }
-        50 => result = 1
-    }
-    ";
+use std::{env, fs};
 
-    let lexer = Lexer::new(code);
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let file_path = if args.len() <= 1 {
+        "./main.crn"
+    } else {
+        &args[1]
+    };
+
+    println!("--- Crane(lift) Compiler ---");
+    println!("Reading: {}", file_path);
+
+    // read file
+    let code = fs::read_to_string(file_path).unwrap_or_else(|_| {
+        eprintln!("[Error] Could not find or read file: {}", file_path);
+        std::process::exit(1);
+    });
+
+    // compile
+    let lexer = Lexer::new(&code);
     let parser = Parser::new(lexer);
     let mut compiler = Compiler::new();
 
     let code_ptr = compiler.compile_main(parser);
 
+    // run program
     let jitted_func: fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
 
     let result = jitted_func();
-
-    println!("JIT result: {}", result);
+    println!("---------- Result ----------");
+    println!("Return Value: {}", result);
 }
