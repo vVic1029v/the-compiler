@@ -209,6 +209,12 @@ pub struct LetStatement {
     pub value: Expression,
 }
 
+#[derive(Debug, PartialEq, Clone)]
+pub struct ReassignStatement {
+    pub name: String,
+    pub value: Expression,
+}
+
 // branch
 #[derive(Debug, PartialEq, Clone)]
 pub struct MatchArm {
@@ -227,6 +233,7 @@ pub struct MatchStatement {
 pub enum Statement {
     Match(MatchStatement),
     Let(LetStatement),
+    Reassign(ReassignStatement),
     Block(Vec<Statement>),
     EOF,
 }
@@ -317,10 +324,25 @@ impl Parser {
         assert!(self.cur_token == Token::Assign, "[Parser] Expected assignment operator but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column);
         self.next_token(); // expression
 
-        // expression
         let value = self.parse_expression();
 
-        LetStatement{name, value}
+        LetStatement { name, value }
+    }
+
+    fn parse_reassign_statement(&mut self) -> ReassignStatement {
+        // identifier
+        let name = if let Token::Identifier(ref n) = self.cur_token {
+            n.clone()
+        } else {
+            panic!("[Parser] I don't even know if it's possible to reach this state but you did congrats. {:?} instead of Identifier at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column)
+        };
+        self.next_token(); // equals
+        assert!(self.cur_token == Token::Assign, "[Parser] Expected assignment operator but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column);
+        self.next_token(); // expression
+        
+        let value = self.parse_expression();
+
+        ReassignStatement { name, value }
     }
 
     fn parse_match_statement(&mut self) -> MatchStatement {
@@ -360,6 +382,7 @@ impl Parser {
             Token::LBrace => Statement::Block(self.parse_block_statement()),
             Token::Match => Statement::Match(self.parse_match_statement()),
             Token::Let => Statement::Let(self.parse_let_statement()),
+            Token::Identifier(_) => Statement::Reassign(self.parse_reassign_statement()),
             Token::EOF => Statement::EOF,
             any => panic!("[Parser] Expected Statement but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
         }
@@ -378,12 +401,43 @@ use cranelift_module::{Module, Linkage};
 
 struct FunctionCompiler<'a> {
     builder: FunctionBuilder<'a>,
-    variables: &'a mut HashMap<String, Variable>,
-    variable_types: &'a mut HashMap<String, Type>,
+    variables: &'a mut Vec<HashMap<String, Variable>>,
+    variable_types: &'a mut Vec<HashMap<String, Type>>,
     variable_index: &'a mut usize,
 }
 
 impl<'a> FunctionCompiler<'a> {
+    // scope
+    fn push_scope(&mut self) {
+        self.variables.push(HashMap::new());
+        self.variable_types.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.variables.pop();
+        self.variable_types.pop();
+    }
+
+    // Searches from the current scope up to the global scope
+    fn find_variable(&self, name: &str) -> Option<&Variable> {
+        for scope in self.variables.iter().rev() {
+            if let Some(var) = scope.get(name) {
+                return Some(var);
+            }
+        }
+        None
+    }
+
+    fn find_type(&self, name: &str) -> Option<&Type> {
+        for scope in self.variable_types.iter().rev() {
+            if let Some(t) = scope.get(name) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    // type
     fn get_type(&self, expr: &Expression) -> Type {
         match expr {
             Expression::IntegerLiteral(_) => types::I32,
@@ -395,12 +449,13 @@ impl<'a> FunctionCompiler<'a> {
             },
             Expression::UnaryOp(Token::Bang, _) => types::I8,
             Expression::VariableReference(name) => {
-                *self.variable_types.get(name).expect("Undefined variable type lookup")
+                *self.find_type(name).expect("[Compiler] Undefined variable type lookup")
             }
             _ => types::I32,
         }
     }
 
+    // compilation
     fn compile_expression(&mut self, expr: Expression) -> Value {
         let typ = self.get_type(&expr);
         match expr {
@@ -411,7 +466,7 @@ impl<'a> FunctionCompiler<'a> {
                 self.builder.ins().iconst(typ, if b { 1 } else { 0 })
             }
             Expression::VariableReference(name) => {
-                let var = self.variables.get(&name).expect("Undefined variable");
+                let var = self.find_variable(&name).expect("[Compiler] Undefined variable");
                 self.builder.use_var(*var)
             }
             Expression::BinaryOp(left, op, right) => {
@@ -427,7 +482,7 @@ impl<'a> FunctionCompiler<'a> {
                     Token::GreaterThan => self.builder.ins().icmp(IntCC::SignedGreaterThan, lhs, rhs),
                     Token::LessThanEqual => self.builder.ins().icmp(IntCC::SignedLessThanOrEqual, lhs, rhs),
                     Token::GreaterThanEqual => self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, lhs, rhs),
-                    _ => unimplemented!("Binary operator {:?} not supported", op),
+                    _ => unimplemented!("[Compiler] Binary operator {:?} not supported", op),
                 }
             }
             Expression::UnaryOp(op, expr) => {
@@ -438,7 +493,7 @@ impl<'a> FunctionCompiler<'a> {
                         let one = self.builder.ins().iconst(types::I8, 1);
                         self.builder.ins().bxor(fin_expr, one)
                     }
-                    _ => unimplemented!("Unary operator {:?} not supported", op)
+                    _ => unimplemented!("[Compiler] Unary operator {:?} not supported", op)
                 }
             }
         }
@@ -459,7 +514,11 @@ impl<'a> FunctionCompiler<'a> {
 
             self.builder.switch_to_block(arm_body_block);
             self.builder.seal_block(arm_body_block);
+
+            // the consequence
+            self.push_scope();
             self.compile_statement(arm.consequence);
+            self.pop_scope();
 
             if !self.builder.is_unreachable() {
                 self.builder.ins().jump(exit_block, &[]);
@@ -477,27 +536,44 @@ impl<'a> FunctionCompiler<'a> {
         self.builder.seal_block(exit_block);
     }
 
+    fn compile_let_statement(&mut self, l: LetStatement) {
+        if self.find_variable(&l.name).is_some() {
+            panic!("[Compiler] Variable '{}' is already defined", l.name);
+        }
+
+        let val_typ = self.get_type(&l.value);
+        let val = self.compile_expression(l.value);
+        let var = Variable::from_u32(*self.variable_index as u32);
+
+        self.builder.declare_var(var, val_typ);
+        self.builder.def_var(var, val);
+
+        self.variables.last_mut().unwrap().insert(l.name.clone(), var);
+        self.variable_types.last_mut().unwrap().insert(l.name, val_typ);
+
+        *self.variable_index += 1;
+    }
+
+    fn compile_reassign_statement(&mut self, r: ReassignStatement) {
+        let var = *self.find_variable(&r.name).expect("[Compiler] Undefined variable");
+
+        let new_val = self.compile_expression(r.value);
+        self.builder.def_var(var, new_val);
+    }
+
     fn compile_statement(&mut self, stmt: Statement) {
         match stmt {
-            Statement::Let(l) => {
-                let val_typ = self.get_type(&l.value);
-                let val = self.compile_expression(l.value);
-                let var = Variable::from_u32(*self.variable_index as u32);
-
-                self.builder.declare_var(var, val_typ);
-                self.builder.def_var(var, val);
-
-                self.variables.insert(l.name.clone(), var);
-                self.variable_types.insert(l.name, val_typ);
-                *self.variable_index += 1;
-            }
+            Statement::Let(l) => self.compile_let_statement(l),
+            Statement::Match(m) => self.compile_match_statement(m),
+            Statement::Reassign(r) => self.compile_reassign_statement(r),
             Statement::Block(stmts) => {
+                self.push_scope();
                 for s in stmts {
                     self.compile_statement(s);
                 }
+                self.pop_scope();
             }
-            Statement::Match(m) => self.compile_match_statement(m),
-            _ => {}
+            Statement::EOF => {}
         }
     }
 }
@@ -507,8 +583,8 @@ struct Compiler {
     builder_context: FunctionBuilderContext,
     ctx: Context,
     module: JITModule,
-    variables: HashMap<String, Variable>,
-    variable_types: HashMap<String, Type>,
+    variables: Vec<HashMap<String, Variable>>,
+    variable_types: Vec<HashMap<String, Type>>,
     variable_index: usize,
 }
 
@@ -530,8 +606,8 @@ impl Compiler {
             builder_context: FunctionBuilderContext::new(),
             ctx: module.make_context(),
             module,
-            variables: HashMap::new(),
-            variable_types: HashMap::new(),
+            variables: vec![HashMap::new()],
+            variable_types: vec![HashMap::new()],
             variable_index: 0,
         }
     }
@@ -560,7 +636,7 @@ impl Compiler {
         if !fn_compiler.builder.is_unreachable() {
             // let zero = fn_compiler.builder.ins().iconst(types::I32, 0);
             // fn_compiler.builder.ins().return_(&[zero]);
-            let var = fn_compiler.variables.get("result").expect("Variable 'result' not found");
+            let var = fn_compiler.find_variable("result").expect("[Compiler] Variable 'result' not found");
             let val = fn_compiler.builder.use_var(*var);
             fn_compiler.builder.ins().return_(&[val]);
         }
@@ -580,12 +656,15 @@ impl Compiler {
 
 fn main() {
     let code = "
-    let a = 100
+    let a = 50
+    let result = 67
     match a {
-        50 => let b = 1
-        100 => let c = 1
+        100 => {
+            result = 2
+            let a = 99
+        }
+        50 => result = 1
     }
-    let result = b+c
     ";
 
     let lexer = Lexer::new(code);
