@@ -2,6 +2,8 @@
 pub enum Token {
     // Keywords
     Let,
+    True,
+    False,
     
     // Literals and Identifiers
     Identifier(String),
@@ -11,13 +13,46 @@ pub enum Token {
     Assign,
     Plus,
     Asterisk,
+    LessThan,
+    GreaterThan,
+
+    Equal,
+    NotEqual,
+    LessThanEqual,
+    GreaterThanEqual,
+
+    Minus,
+    
+    LParen,
+    RParen,
+
+    LBrace,
+    RBrace,
     
     EOF,
 }
+const SYMBOLS: &[(&str, Token)] = &[
+    ("==", Token::Equal),
+    ("!=", Token::NotEqual),
+    ("<=", Token::LessThanEqual),
+    (">=", Token::GreaterThanEqual),
+    ("<", Token::LessThan),
+    (">", Token::GreaterThan),
+    ("=", Token::Assign),
+    ("+", Token::Plus),
+    ("-", Token::Minus),
+    ("*", Token::Asterisk),
+    ("(", Token::LParen),
+    (")", Token::RParen),
+    ("{", Token::LBrace),
+    ("}", Token::RBrace)
+];
 
 impl Token {
     pub fn precedence(&self) -> i32 {
         match self {
+            Token::Equal | Token::NotEqual => 5,
+            Token::LessThan | Token::GreaterThan => 7,
             Token::Plus => 10,
             Token::Asterisk => 20,
             _ => 0,
@@ -72,6 +107,22 @@ impl Lexer {
         s
     }
 
+    fn try_read_symbol_token(&mut self) -> Option<Token> {
+        for &(symbol_str, ref token) in SYMBOLS {
+            let len = symbol_str.len();
+            if self.position + len <= self.chars.len() {
+                let slice: String = self.chars[self.position..self.position+len].iter().collect();
+                if slice == symbol_str {
+                    for _ in 0..len {
+                        self.increment_position(false);
+                    }
+                    return Some(token.clone())
+                }
+            }
+        }
+        None
+    }
+
     pub fn next_token(&mut self) -> Token {
         while let Some(&c) = self.chars.get(self.position) {
             if !c.is_whitespace() { break; }
@@ -83,20 +134,12 @@ impl Lexer {
         }
         if self.position >= self.chars.len() {return Token::EOF}
 
+        if let Some(token) = self.try_read_symbol_token() {
+            return token
+        }
+
         let c = self.chars[self.position];
         match c {
-            '+' => {
-                self.increment_position(false);
-                Token::Plus
-            }
-            '*' => {
-                self.increment_position(false);
-                Token::Asterisk
-            }
-            '=' => {
-                self.increment_position(false);
-                Token::Assign
-            }
             '0'..='9' => {
                 let val = self.read_number_token();
                 Token::Integer(val)
@@ -106,6 +149,8 @@ impl Lexer {
                 // check if identifier is a keyword
                 match val.as_str() {
                     "let" => Token::Let,
+                    "true" => Token::True,
+                    "false" => Token::False,
                     _ => Token::Identifier(val)
                 }
             }
@@ -120,8 +165,10 @@ impl Lexer {
 #[derive(Debug, PartialEq, Clone)]
 pub enum Expression {
     IntegerLiteral(i32),
+    BooleanLiteral(bool),
     VariableReference(String),
     BinaryOp(Box<Expression>, Token, Box<Expression>),
+    UnaryOp(Token, Box<Expression>)
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -133,6 +180,7 @@ pub struct LetStatement {
 #[derive(Debug, PartialEq, Clone)]
 pub enum Statement {
     Let(LetStatement),
+    Block(Vec<Statement>),
     EOF,
 }
 
@@ -163,6 +211,25 @@ impl Parser {
         let mut left = match self.cur_token.clone() {
             Token::Integer(n) => Expression::IntegerLiteral(n),
             Token::Identifier(name) => Expression::VariableReference(name),
+            Token::True => Expression::BooleanLiteral(true),
+            Token::False => Expression::BooleanLiteral(false),
+
+            Token::LParen => {
+                self.next_token();
+                let expr = self.parse_expression(0);
+                self.next_token();
+                if self.cur_token != Token::RParen {
+                    panic!("Expected ')' but got {:?} instead", self.cur_token);
+                }
+                expr
+            }
+
+            Token::Minus => {
+                self.next_token();
+                let expr = self.parse_expression(30);
+                Expression::UnaryOp(Token::Minus, Box::new(expr))
+            }
+
             any => panic!("Expected Expression but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
         };
 
@@ -205,8 +272,23 @@ impl Parser {
         LetStatement{name, value}
     }
 
+    fn parse_block_statement(&mut self) -> Vec<Statement> {
+        let mut statements = Vec::new();
+        self.next_token(); // eat the {
+        while self.cur_token != Token::RBrace && self.cur_token != Token::EOF {
+            let stmt = self.next_statement();
+            statements.push(stmt);
+        }
+        if self.cur_token != Token::RBrace {
+            panic!("Expected '}}' at <{}:{}>", self.lexer.row, self.lexer.column);
+        }
+        self.next_token(); // eat the }
+        statements
+    }
+
     fn next_statement(&mut self) -> Statement {
         match &self.cur_token {
+            Token::LBrace => Statement::Block(self.parse_block_statement()),
             Token::Let => Statement::Let(self.parse_let_statement()),
             Token::EOF => Statement::EOF,
             any => panic!("Expected Statement but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
@@ -217,7 +299,7 @@ impl Parser {
 
 
 fn main() {
-    let lexer = Lexer::new("let variable=1*2*x");
+    let lexer = Lexer::new("{let x=1}");
     let mut parser = Parser::new(lexer);
 
     loop {
