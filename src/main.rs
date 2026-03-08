@@ -3,6 +3,8 @@
 #[derive(Debug, PartialEq, Clone)]
 pub enum Token {
     // Keywords
+    Loop,
+    Break,
     Match,
     Let,
     If,
@@ -38,6 +40,8 @@ pub enum Token {
     EOF,
 }
 const KEYWORDS: &[(&str, Token)] = &[
+    ("loop", Token::Loop),
+    ("break", Token::Break),
     ("match", Token::Match),
     ("let", Token::Let),
     ("true", Token::True),
@@ -94,6 +98,21 @@ struct Lexer {
     row: i32,
 }
 
+// wizard shit 
+fn is_emojic(c: char) -> bool {
+    match c {
+        // Combined range for most pictographs/emoticons (Fixes warning)
+        '\u{1F300}'..='\u{1F9FF}' => true,
+        // Dingbats & Miscellaneous Symbols
+        '\u{2600}'..='\u{27BF}' => true,
+        // General Punctuation (Where ‼ lives)
+        '\u{2000}'..='\u{2BFF}' => true,
+        // Variation Selectors (The invisible \u{FE0F} fixing your panic)
+        '\u{FE00}'..='\u{FE0F}' => true,
+        _ => false,
+    }
+}
+
 impl Lexer {
     fn new(input: &str) -> Self {
         Self {
@@ -127,7 +146,7 @@ impl Lexer {
     fn read_identifier_token(&mut self) -> String {
         let mut s = String::new();
         while let Some(&c) = self.chars.get(self.position) {
-            if !c.is_alphanumeric() { break; }
+            if !c.is_alphanumeric() && c != '_' && !is_emojic(c) { break; }
             s.push(c);
             self.increment_position(false);
         }
@@ -181,7 +200,7 @@ impl Lexer {
                 let val = self.read_number_token();
                 Token::Integer(val)
             }
-            'a'..='z' | 'A'..='Z' | '_' => {
+            c if c.is_alphabetic() || c == '_' || is_emojic(c) => {
                 let val = self.read_identifier_token();
                 self.match_keyword_or_identifier(&val)
             }
@@ -228,13 +247,20 @@ pub struct MatchStatement {
     pub arms: Vec<MatchArm>,
 }
 
+#[derive(Debug, PartialEq, Clone)]
+pub struct LoopStatement {
+    pub loop_statement: Box<Statement>,
+}
+
 // statement
 #[derive(Debug, PartialEq, Clone)]
 pub enum Statement {
+    Loop(LoopStatement),
     Match(MatchStatement),
     Let(LetStatement),
     Reassign(ReassignStatement),
     Block(Vec<Statement>),
+    Break,
     EOF,
 }
 
@@ -377,8 +403,16 @@ impl Parser {
         statements
     }
 
+    fn parse_loop_statement(&mut self) -> LoopStatement {
+        self.next_token(); // eat loop
+        let stmt = self.next_statement();
+        LoopStatement {loop_statement: Box::new(stmt)}
+    }
+
     fn next_statement(&mut self) -> Statement {
         match &self.cur_token {
+            Token::Break => {self.next_token(); Statement::Break},
+            Token::Loop => Statement::Loop(self.parse_loop_statement()),
             Token::LBrace => Statement::Block(self.parse_block_statement()),
             Token::Match => Statement::Match(self.parse_match_statement()),
             Token::Let => Statement::Let(self.parse_let_statement()),
@@ -404,6 +438,7 @@ struct FunctionCompiler<'a> {
     variables: &'a mut Vec<HashMap<String, Variable>>,
     variable_types: &'a mut Vec<HashMap<String, Type>>,
     variable_index: &'a mut usize,
+    loop_stack: &'a mut Vec<(Block, Block)>,
 }
 
 impl<'a> FunctionCompiler<'a> {
@@ -561,14 +596,53 @@ impl<'a> FunctionCompiler<'a> {
         self.builder.def_var(var, new_val);
     }
 
+    fn compile_loop_statement(&mut self, l: LoopStatement) {
+        let loop_top = self.builder.create_block();
+        let loop_exit = self.builder.create_block();
+
+        self.loop_stack.push((loop_top, loop_exit));
+
+        self.builder.ins().jump(loop_top, &[]);
+        self.builder.switch_to_block(loop_top);
+
+        self.compile_statement(*l.loop_statement);
+
+        if !self.builder.is_unreachable() {
+            self.builder.ins().jump(loop_top, &[]);
+        }
+
+        self.builder.seal_block(loop_top);
+
+        self.builder.switch_to_block(loop_exit);
+        self.builder.seal_block(loop_exit);
+
+        self.loop_stack.pop();
+    }
+
     fn compile_statement(&mut self, stmt: Statement) {
         match stmt {
+            Statement::Break => {
+                let (_, loop_exit) = self.loop_stack.last()
+                    .expect("[Compiler] 'break' used outside of a loop")
+                    .clone();
+
+                self.builder.ins().jump(loop_exit, &[]);
+
+                // move insertion point to a new dead block
+                let dead_block = self.builder.create_block();
+                self.builder.switch_to_block(dead_block);
+                self.builder.seal_block(dead_block);
+            },
+            Statement::Loop(l) => self.compile_loop_statement(l),
             Statement::Let(l) => self.compile_let_statement(l),
             Statement::Match(m) => self.compile_match_statement(m),
             Statement::Reassign(r) => self.compile_reassign_statement(r),
             Statement::Block(stmts) => {
                 self.push_scope();
                 for s in stmts {
+                    if self.builder.is_unreachable() {
+                        break;
+                    }
                     self.compile_statement(s);
                 }
                 self.pop_scope();
@@ -586,6 +660,7 @@ struct Compiler {
     variables: Vec<HashMap<String, Variable>>,
     variable_types: Vec<HashMap<String, Type>>,
     variable_index: usize,
+    loop_stack: Vec<(Block, Block)>
 }
 
 impl Compiler {
@@ -609,6 +684,7 @@ impl Compiler {
             variables: vec![HashMap::new()],
             variable_types: vec![HashMap::new()],
             variable_index: 0,
+            loop_stack: vec![]
         }
     }
 
@@ -620,6 +696,7 @@ impl Compiler {
             variables: &mut self.variables,
             variable_types: &mut self.variable_types,
             variable_index: &mut self.variable_index,
+            loop_stack: &mut self.loop_stack,
         };
 
         let entry_block = fn_compiler.builder.create_block();

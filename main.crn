@@ -1,8 +1,9 @@
-let a = 50
-let result = 67
-match a {
-    100 => {
-        result = 2
+let result = 2
+let i = 0
+loop {
+    match i {
+        10 => break
     }
-    50 => result = 1
+    result = result * 2
+    i = i+1
 }
