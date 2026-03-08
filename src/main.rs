@@ -1,6 +1,9 @@
+// --- Lexer ---
+
 #[derive(Debug, PartialEq, Clone)]
 pub enum Token {
     // Keywords
+    Match,
     Let,
     If,
     True,
@@ -11,6 +14,7 @@ pub enum Token {
     Integer(i32),
     
     // Symbols
+    Then,
     Assign,
     Plus,
     Asterisk,
@@ -33,7 +37,15 @@ pub enum Token {
     
     EOF,
 }
+const KEYWORDS: &[(&str, Token)] = &[
+    ("match", Token::Match),
+    ("let", Token::Let),
+    ("true", Token::True),
+    ("false", Token::False),
+];
+
 const SYMBOLS: &[(&str, Token)] = &[
+    ("=>", Token::Then),
     ("==", Token::Equal),
     ("!=", Token::NotEqual),
     ("<=", Token::LessThanEqual),
@@ -138,6 +150,16 @@ impl Lexer {
         None
     }
 
+    fn match_keyword_or_identifier(&self, ident: &str) -> Token {
+        for &(kw_str, ref token) in KEYWORDS {
+            if ident == kw_str {
+                return token.clone();
+            }
+        }
+        // If we didn't find it in the KEYWORDS list, it's just a user-defined name
+        Token::Identifier(ident.to_string())
+    }
+
     pub fn next_token(&mut self) -> Token {
         while let Some(&c) = self.chars.get(self.position) {
             if !c.is_whitespace() { break; }
@@ -161,13 +183,7 @@ impl Lexer {
             }
             'a'..='z' | 'A'..='Z' | '_' => {
                 let val = self.read_identifier_token();
-                // check if identifier is a keyword
-                match val.as_str() {
-                    "let" => Token::Let,
-                    "true" => Token::True,
-                    "false" => Token::False,
-                    _ => Token::Identifier(val)
-                }
+                self.match_keyword_or_identifier(&val)
             }
             _ => panic!("[Lexer] Unexpected character at <{}:{}>: {}", self.row, self. column, c)
         }
@@ -175,7 +191,7 @@ impl Lexer {
 }
 
 
-// ---
+// --- Parser ---
 
 #[derive(Debug, PartialEq, Clone)]
 pub enum Expression {
@@ -186,14 +202,30 @@ pub enum Expression {
     UnaryOp(Token, Box<Expression>)
 }
 
+// assignment
 #[derive(Debug, PartialEq, Clone)]
 pub struct LetStatement {
     pub name: String,
     pub value: Expression,
 }
 
+// branch
+#[derive(Debug, PartialEq, Clone)]
+pub struct MatchArm {
+    pub pattern: Expression,
+    pub consequence: Statement,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct MatchStatement {
+    pub condition: Expression,
+    pub arms: Vec<MatchArm>,
+}
+
+// statement
 #[derive(Debug, PartialEq, Clone)]
 pub enum Statement {
+    Match(MatchStatement),
     Let(LetStatement),
     Block(Vec<Statement>),
     EOF,
@@ -217,7 +249,7 @@ impl Parser {
         self.peek_token = self.lexer.next_token();
     }
 
-    fn parse_expression(&mut self, precedence: i32) -> Expression {
+    fn _inner_parse_expression(&mut self, precedence: i32) -> Expression {
         // precedence is precedence of symbol behind first value
         // 1 + 2 * 3 + 4
         //     ^ 
@@ -227,7 +259,7 @@ impl Parser {
             let op = self.cur_token.clone();
             let prec = op.unary_precedence();
             self.next_token();
-            Expression::UnaryOp(op, Box::new(self.parse_expression(prec)))
+            Expression::UnaryOp(op, Box::new(self._inner_parse_expression(prec)))
         } else {
             match self.cur_token.clone() {
                 Token::Integer(n) => Expression::IntegerLiteral(n),
@@ -237,7 +269,7 @@ impl Parser {
 
                 Token::LParen => {
                     self.next_token();
-                    let expr = self.parse_expression(0);
+                    let expr = self._inner_parse_expression(0);
                     self.next_token();
                     if self.cur_token != Token::RParen {
                         panic!("[Parser] Expected ')' but got {:?} instead", self.cur_token);
@@ -255,13 +287,19 @@ impl Parser {
             let op_precedence = op.precedence();
 
             self.next_token();
-            let right = self.parse_expression(op_precedence); // cursor remains on the last token visited
+            let right = self._inner_parse_expression(op_precedence); // cursor remains on the last token visited
             
             // so when we go back to a low precedence it consumes next
             left = Expression::BinaryOp(Box::new(left), op, Box::new(right));
         }
 
         left
+    }
+
+    fn parse_expression(&mut self) -> Expression {
+        let expr = self._inner_parse_expression(0);
+        self.next_token();
+        expr
     }
     
     fn parse_let_statement(&mut self) -> LetStatement {
@@ -276,15 +314,33 @@ impl Parser {
         };
 
         self.next_token(); // equals
-        assert!(self.cur_token == Token::Assign, "[Parser] Expected assignment operator");
+        assert!(self.cur_token == Token::Assign, "[Parser] Expected assignment operator but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column);
         self.next_token(); // expression
 
         // expression
-        let value = self.parse_expression(0);
-
-        self.next_token(); // token after statement
+        let value = self.parse_expression();
 
         LetStatement{name, value}
+    }
+
+    fn parse_match_statement(&mut self) -> MatchStatement {
+        self.next_token(); // eat the "match"
+        let condition = self.parse_expression();
+        assert!(self.cur_token == Token::LBrace, "[Parser] Expected '{{' after match condition but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column);
+        self.next_token(); // eat {
+
+        let mut arms = Vec::new();
+        while self.cur_token != Token::RBrace && self.cur_token != Token::EOF {
+            let pattern = self.parse_expression();
+            assert!(self.cur_token == Token::Then, "[Parser] Expected '=>' after pattern but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column);
+            self.next_token(); // eat =>
+            let consequence = self.next_statement();
+            arms.push(MatchArm{pattern, consequence});
+        }
+
+        assert!(self.cur_token == Token::RBrace, "[Parser] Expected '}}' after match condition but got {:?} instead at <{}:{}>", self.cur_token, self.lexer.row, self.lexer.column);
+        self.next_token(); // eat }
+        MatchStatement { condition, arms }
     }
 
     fn parse_block_statement(&mut self) -> Vec<Statement> {
@@ -294,9 +350,7 @@ impl Parser {
             let stmt = self.next_statement();
             statements.push(stmt);
         }
-        if self.cur_token != Token::RBrace {
-            panic!("[Parser] Expected '}}' at <{}:{}>", self.lexer.row, self.lexer.column);
-        }
+        assert!(self.cur_token == Token::RBrace, "[Parser] Expected '}}' at <{}:{}>", self.lexer.row, self.lexer.column);
         self.next_token(); // eat the }
         statements
     }
@@ -304,6 +358,7 @@ impl Parser {
     fn next_statement(&mut self) -> Statement {
         match &self.cur_token {
             Token::LBrace => Statement::Block(self.parse_block_statement()),
+            Token::Match => Statement::Match(self.parse_match_statement()),
             Token::Let => Statement::Let(self.parse_let_statement()),
             Token::EOF => Statement::EOF,
             any => panic!("[Parser] Expected Statement but got {:?} instead at <{}:{}>", any, self.lexer.row, self.lexer.column),
@@ -311,15 +366,237 @@ impl Parser {
     }
 }
 
+// --- Compiler ---
 
+use std::collections::HashMap;
+use cranelift::prelude::*;
+use cranelift::codegen::Context;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Module, Linkage};
+
+// --- Worker ---
+
+struct FunctionCompiler<'a> {
+    builder: FunctionBuilder<'a>,
+    variables: &'a mut HashMap<String, Variable>,
+    variable_types: &'a mut HashMap<String, Type>,
+    variable_index: &'a mut usize,
+}
+
+impl<'a> FunctionCompiler<'a> {
+    fn get_type(&self, expr: &Expression) -> Type {
+        match expr {
+            Expression::IntegerLiteral(_) => types::I32,
+            Expression::BooleanLiteral(_) => types::I8,
+            Expression::BinaryOp(_, op, _) => match op {
+                Token::Equal | Token::NotEqual | Token::LessThan | 
+                Token::GreaterThan | Token::LessThanEqual | Token::GreaterThanEqual => types::I8,
+                _ => types::I32,
+            },
+            Expression::UnaryOp(Token::Bang, _) => types::I8,
+            Expression::VariableReference(name) => {
+                *self.variable_types.get(name).expect("Undefined variable type lookup")
+            }
+            _ => types::I32,
+        }
+    }
+
+    fn compile_expression(&mut self, expr: Expression) -> Value {
+        let typ = self.get_type(&expr);
+        match expr {
+            Expression::IntegerLiteral(num) => {
+                self.builder.ins().iconst(typ, i64::from(num))
+            }
+            Expression::BooleanLiteral(b) => {
+                self.builder.ins().iconst(typ, if b { 1 } else { 0 })
+            }
+            Expression::VariableReference(name) => {
+                let var = self.variables.get(&name).expect("Undefined variable");
+                self.builder.use_var(*var)
+            }
+            Expression::BinaryOp(left, op, right) => {
+                let lhs = self.compile_expression(*left);
+                let rhs = self.compile_expression(*right);
+                match op {
+                    Token::Plus => self.builder.ins().iadd(lhs, rhs),
+                    Token::Minus => self.builder.ins().isub(lhs, rhs),
+                    Token::Asterisk => self.builder.ins().imul(lhs, rhs),
+                    Token::Equal => self.builder.ins().icmp(IntCC::Equal, lhs, rhs),
+                    Token::NotEqual => self.builder.ins().icmp(IntCC::NotEqual, lhs, rhs),
+                    Token::LessThan => self.builder.ins().icmp(IntCC::SignedLessThan, lhs, rhs),
+                    Token::GreaterThan => self.builder.ins().icmp(IntCC::SignedGreaterThan, lhs, rhs),
+                    Token::LessThanEqual => self.builder.ins().icmp(IntCC::SignedLessThanOrEqual, lhs, rhs),
+                    Token::GreaterThanEqual => self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, lhs, rhs),
+                    _ => unimplemented!("Binary operator {:?} not supported", op),
+                }
+            }
+            Expression::UnaryOp(op, expr) => {
+                let fin_expr = self.compile_expression(*expr);
+                match op {
+                    Token::Minus => self.builder.ins().ineg(fin_expr),
+                    Token::Bang => {
+                        let one = self.builder.ins().iconst(types::I8, 1);
+                        self.builder.ins().bxor(fin_expr, one)
+                    }
+                    _ => unimplemented!("Unary operator {:?} not supported", op)
+                }
+            }
+        }
+    }
+
+    fn compile_match_statement(&mut self, m: MatchStatement) {
+        let condition_val = self.compile_expression(m.condition);
+        let exit_block = self.builder.create_block();
+
+        for arm in m.arms {
+            let arm_body_block = self.builder.create_block();
+            let next_arm_block = self.builder.create_block();
+
+            let pattern_val = self.compile_expression(arm.pattern);
+            let is_match = self.builder.ins().icmp(IntCC::Equal, condition_val, pattern_val);
+
+            self.builder.ins().brif(is_match, arm_body_block, &[], next_arm_block, &[]);
+
+            self.builder.switch_to_block(arm_body_block);
+            self.builder.seal_block(arm_body_block);
+            self.compile_statement(arm.consequence);
+
+            if !self.builder.is_unreachable() {
+                self.builder.ins().jump(exit_block, &[]);
+            }
+
+            self.builder.switch_to_block(next_arm_block);
+            self.builder.seal_block(next_arm_block);
+        }
+
+        if !self.builder.is_unreachable() {
+            self.builder.ins().jump(exit_block, &[]);
+        }
+
+        self.builder.switch_to_block(exit_block);
+        self.builder.seal_block(exit_block);
+    }
+
+    fn compile_statement(&mut self, stmt: Statement) {
+        match stmt {
+            Statement::Let(l) => {
+                let val_typ = self.get_type(&l.value);
+                let val = self.compile_expression(l.value);
+                let var = Variable::from_u32(*self.variable_index as u32);
+
+                self.builder.declare_var(var, val_typ);
+                self.builder.def_var(var, val);
+
+                self.variables.insert(l.name.clone(), var);
+                self.variable_types.insert(l.name, val_typ);
+                *self.variable_index += 1;
+            }
+            Statement::Block(stmts) => {
+                for s in stmts {
+                    self.compile_statement(s);
+                }
+            }
+            Statement::Match(m) => self.compile_match_statement(m),
+            _ => {}
+        }
+    }
+}
+
+// --- Host ---
+struct Compiler {
+    builder_context: FunctionBuilderContext,
+    ctx: Context,
+    module: JITModule,
+    variables: HashMap<String, Variable>,
+    variable_types: HashMap<String, Type>,
+    variable_index: usize,
+}
+
+impl Compiler {
+    fn new() -> Self {
+        let mut flag_builder = settings::builder();
+        flag_builder.set("use_colocated_libcalls", "false").unwrap();
+        flag_builder.set("is_pic", "false").unwrap();
+        
+        let isa_builder = cranelift_native::builder().unwrap_or_else(|msg| {
+            panic!("host machine is not supported: {}", msg);
+        });
+        
+        let isa = isa_builder.finish(settings::Flags::new(flag_builder)).unwrap();
+        let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+        let module = JITModule::new(builder);
+
+        Self {
+            builder_context: FunctionBuilderContext::new(),
+            ctx: module.make_context(),
+            module,
+            variables: HashMap::new(),
+            variable_types: HashMap::new(),
+            variable_index: 0,
+        }
+    }
+
+    pub fn compile_main(&mut self, mut parser: Parser) -> *const u8 {
+        self.ctx.func.signature.returns.push(AbiParam::new(types::I32));
+
+        let mut fn_compiler = FunctionCompiler {
+            builder: FunctionBuilder::new(&mut self.ctx.func, &mut self.builder_context),
+            variables: &mut self.variables,
+            variable_types: &mut self.variable_types,
+            variable_index: &mut self.variable_index,
+        };
+
+        let entry_block = fn_compiler.builder.create_block();
+        fn_compiler.builder.append_block_params_for_function_params(entry_block);
+        fn_compiler.builder.switch_to_block(entry_block);
+        fn_compiler.builder.seal_block(entry_block);
+
+        loop {
+            let stmt = parser.next_statement();
+            if stmt == Statement::EOF { break; }
+            fn_compiler.compile_statement(stmt);
+        }
+
+        if !fn_compiler.builder.is_unreachable() {
+            // let zero = fn_compiler.builder.ins().iconst(types::I32, 0);
+            // fn_compiler.builder.ins().return_(&[zero]);
+            let var = fn_compiler.variables.get("result").expect("Variable 'result' not found");
+            let val = fn_compiler.builder.use_var(*var);
+            fn_compiler.builder.ins().return_(&[val]);
+        }
+
+        fn_compiler.builder.finalize();
+
+        let id = self.module.declare_function("main", Linkage::Export, &self.ctx.func.signature).unwrap();
+        self.module.define_function(id, &mut self.ctx).unwrap();
+        self.module.clear_context(&mut self.ctx);
+        self.module.finalize_definitions().unwrap();
+
+        self.module.get_finalized_function(id)
+    }
+}
+
+// --- Debug ---
 
 fn main() {
-    let lexer = Lexer::new("{let x=1-2}");
-    let mut parser = Parser::new(lexer);
-
-    loop {
-        let statement = parser.next_statement();
-        println!("{:?}", statement);
-        if statement == Statement::EOF { break; }
+    let code = "
+    let a = 100
+    match a {
+        50 => let b = 1
+        100 => let c = 1
     }
+    let result = b+c
+    ";
+
+    let lexer = Lexer::new(code);
+    let parser = Parser::new(lexer);
+    let mut compiler = Compiler::new();
+
+    let code_ptr = compiler.compile_main(parser);
+
+    let jitted_func: fn() -> i32 = unsafe { std::mem::transmute(code_ptr) };
+
+    let result = jitted_func();
+
+    println!("JIT result: {}", result);
 }
