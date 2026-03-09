@@ -1,9 +1,15 @@
-let result = 2
-let i = 0
+// prime number checker
+// returns 1 if 🔢 is prime‼️
+
+let 🔢 = 72
+
+let 🚩 = 1
+let 🔍 = 2
+
 loop {
-    match i {
-        10 => break
+    match 🔍 { 🔢 => break }
+    match (🔢 / 🔍) * 🔍 { 🔢 => 
+        { 🚩 = 0 break }
     }
-    result = result * 2
-    i = i+1
+    🔍 = 🔍 + 1
 }

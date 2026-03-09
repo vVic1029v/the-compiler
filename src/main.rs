@@ -20,6 +20,7 @@ pub enum Token {
     Assign,
     Plus,
     Asterisk,
+    Slash,
     LessThan,
     GreaterThan,
 
@@ -48,6 +49,8 @@ const KEYWORDS: &[(&str, Token)] = &[
     ("false", Token::False),
 ];
 
+const LINE_COMMENT_SYMBOL: &str = "//";
+
 const SYMBOLS: &[(&str, Token)] = &[
     ("=>", Token::Then),
     ("==", Token::Equal),
@@ -61,6 +64,7 @@ const SYMBOLS: &[(&str, Token)] = &[
     ("-", Token::Minus),
     ("!", Token::Bang),
     ("*", Token::Asterisk),
+    ("/", Token::Slash),
     ("(", Token::LParen),
     (")", Token::RParen),
     ("{", Token::LBrace),
@@ -71,9 +75,9 @@ impl Token {
     pub fn precedence(&self) -> i32 {
         match self {
             Token::Equal | Token::NotEqual => 5,
-            Token::LessThan | Token::GreaterThan => 7,
+            Token::LessThan | Token::GreaterThan | Token::LessThanEqual | Token::GreaterThanEqual => 7,
             Token::Plus | Token::Minus => 10,
-            Token::Asterisk => 20,
+            Token::Asterisk | Token::Slash => 20,
             _ => 0,
         }
     }
@@ -180,13 +184,24 @@ impl Lexer {
     }
 
     pub fn next_token(&mut self) -> Token {
-        while let Some(&c) = self.chars.get(self.position) {
-            if !c.is_whitespace() { break; }
-            if c == '\n' {
-                self.increment_position(true);
-            } else {
-                self.increment_position(false);
+        loop {
+            while let Some(&c) = self.chars.get(self.position) {
+                if !c.is_whitespace() { break; }
+                self.increment_position(c == '\n');
             }
+
+            // comment
+            if self.position+2<=self.chars.len() {
+                let slice: String = self.chars[self.position..self.position + 2].iter().collect();
+                if slice == LINE_COMMENT_SYMBOL {
+                    while let Some(&c) = self.chars.get(self.position) {
+                        if c == '\n' {break;}
+                        self.increment_position(false);
+                    }
+                    continue;
+                }
+            }
+            break;
         }
         if self.position >= self.chars.len() {return Token::EOF}
 
@@ -299,7 +314,6 @@ impl Parser {
                 Token::Identifier(name) => Expression::VariableReference(name),
                 Token::True => Expression::BooleanLiteral(true),
                 Token::False => Expression::BooleanLiteral(false),
-
                 Token::LParen => {
                     self.next_token();
                     let expr = self._inner_parse_expression(0);
@@ -511,6 +525,7 @@ impl<'a> FunctionCompiler<'a> {
                     Token::Plus => self.builder.ins().iadd(lhs, rhs),
                     Token::Minus => self.builder.ins().isub(lhs, rhs),
                     Token::Asterisk => self.builder.ins().imul(lhs, rhs),
+                    Token::Slash => self.builder.ins().sdiv(lhs, rhs),
                     Token::Equal => self.builder.ins().icmp(IntCC::Equal, lhs, rhs),
                     Token::NotEqual => self.builder.ins().icmp(IntCC::NotEqual, lhs, rhs),
                     Token::LessThan => self.builder.ins().icmp(IntCC::SignedLessThan, lhs, rhs),
@@ -713,7 +728,7 @@ impl Compiler {
         if !fn_compiler.builder.is_unreachable() {
             // let zero = fn_compiler.builder.ins().iconst(types::I32, 0);
             // fn_compiler.builder.ins().return_(&[zero]);
-            let var = fn_compiler.find_variable("result").expect("[Compiler] Variable 'result' not found");
+            let var = fn_compiler.find_variable("🚩").expect("[Compiler] Variable '🚩' not found");
             let val = fn_compiler.builder.use_var(*var);
             fn_compiler.builder.ins().return_(&[val]);
         }
